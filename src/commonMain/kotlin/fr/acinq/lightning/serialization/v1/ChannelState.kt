@@ -4,14 +4,24 @@ import fr.acinq.bitcoin.*
 import fr.acinq.lightning.*
 import fr.acinq.lightning.blockchain.fee.FeeratePerKw
 import fr.acinq.lightning.crypto.ShaChain
-import fr.acinq.lightning.serialization.*
 import fr.acinq.lightning.transactions.Transactions
 import fr.acinq.lightning.utils.BitField
 import fr.acinq.lightning.utils.Either
 import fr.acinq.lightning.utils.UUID
 import fr.acinq.lightning.utils.toByteVector
 import fr.acinq.lightning.wire.*
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.descriptors.element
+import kotlinx.serialization.descriptors.mapSerialDescriptor
+import kotlinx.serialization.encoding.CompositeDecoder
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 
 @Serializable
 sealed class DirectedHtlc {
@@ -270,9 +280,9 @@ data class Commitments(
     val localNextHtlcId: Long,
     val remoteNextHtlcId: Long,
     val payments: Map<Long, UUID>,
-    val remoteNextCommitInfo: Either<WaitingForRevocation, @Serializable(with = PublicKeyKSerializer::class) PublicKey>,
+    @Serializable(with = EitherSerializer::class) val remoteNextCommitInfo: Either<WaitingForRevocation, @Serializable(with = PublicKeyKSerializer::class) PublicKey>,
     val commitInput: Transactions.InputInfo,
-    val remotePerCommitmentSecrets: ShaChain,
+    @Serializable(with = ShaChainSerializer::class) val remotePerCommitmentSecrets: ShaChain,
     @Serializable(with = ByteVector32KSerializer::class) val channelId: ByteVector32,
     val remoteChannelData: EncryptedChannelData = EncryptedChannelData.empty
 ) {
@@ -603,7 +613,7 @@ data class WaitForFundingConfirmed(
     @Serializable(with = TransactionKSerializer::class) val fundingTx: Transaction?,
     val waitingSinceBlock: Long, // how long have we been waiting for the funding tx to confirm
     val deferred: FundingLocked?,
-    val lastSent: Either<FundingCreated, FundingSigned>
+    @Serializable(with = EitherSerializer::class) val lastSent: Either<FundingCreated, FundingSigned>
 ) : ChannelStateWithCommitments() {
     constructor(from: fr.acinq.lightning.channel.WaitForFundingConfirmed) : this(
         StaticParams(from.staticParams),
@@ -847,4 +857,74 @@ data class ErrorInformationLeak(
         currentOnChainFeerates.export(),
         commitments.export(nodeParams)
     )
+}
+
+object ShaChainSerializer : KSerializer<ShaChain> {
+    @OptIn(ExperimentalSerializationApi::class)
+    override val descriptor: SerialDescriptor = buildClassSerialDescriptor("ShaChain") {
+        element("knownHashes", mapSerialDescriptor(String.serializer().descriptor, ByteVector32KSerializer.descriptor))
+        element<Long>("lastIndex", isOptional = true)
+    }
+
+    private fun List<Boolean>.toBinaryString(): String = this.map { if (it) '1' else '0' }.joinToString(separator = "")
+    private fun String.toBooleanList(): List<Boolean> = this.map { it == '1' }
+
+    private val mapSerializer = MapSerializer(String.serializer(), ByteVector32KSerializer)
+
+    override fun serialize(encoder: Encoder, value: ShaChain) {
+        val compositeEncoder = encoder.beginStructure(descriptor)
+        compositeEncoder.encodeSerializableElement(descriptor, 0, mapSerializer, value.knownHashes.mapKeys { it.key.toBinaryString() })
+        if (value.lastIndex != null) compositeEncoder.encodeLongElement(descriptor, 1, value.lastIndex)
+        compositeEncoder.endStructure(descriptor)
+    }
+
+    override fun deserialize(decoder: Decoder): ShaChain {
+        var knownHashes: Map<List<Boolean>, ByteVector32>? = null
+        var lastIndex: Long? = null
+
+        val compositeDecoder = decoder.beginStructure(descriptor)
+        loop@ while (true) {
+            when (compositeDecoder.decodeElementIndex(descriptor)) {
+                CompositeDecoder.DECODE_DONE -> break@loop
+                0 -> knownHashes = compositeDecoder.decodeSerializableElement(descriptor, 0, mapSerializer).mapKeys { it.key.toBooleanList() }
+                1 -> lastIndex = compositeDecoder.decodeLongElement(descriptor, 1)
+            }
+        }
+        compositeDecoder.endStructure(descriptor)
+
+        return ShaChain(
+            knownHashes ?: error("No knownHashes in structure"),
+            lastIndex
+        )
+    }
+}
+
+class EitherSerializer<A : Any, B : Any>(val aSer: KSerializer<A>, val bSer: KSerializer<B>) :
+    KSerializer<Either<A, B>> {
+
+    override val descriptor = buildClassSerialDescriptor("Either", aSer.descriptor, bSer.descriptor) {
+        element("left", aSer.descriptor, isOptional = true)
+        element("right", bSer.descriptor, isOptional = true)
+    }
+
+    override fun serialize(encoder: Encoder, value: Either<A, B>) {
+        val compositeEncoder = encoder.beginStructure(descriptor)
+        when (value) {
+            is Either.Left -> compositeEncoder.encodeSerializableElement(descriptor, 0, aSer, value.value)
+            is Either.Right -> compositeEncoder.encodeSerializableElement(descriptor, 1, bSer, value.value)
+        }
+        compositeEncoder.endStructure(descriptor)
+    }
+
+    override fun deserialize(decoder: Decoder): Either<A, B> {
+        lateinit var either: Either<A, B>
+
+        val compositeDecoder = decoder.beginStructure(descriptor)
+        when (val i = compositeDecoder.decodeElementIndex(descriptor)) {
+            0 -> either = Either.Left(compositeDecoder.decodeSerializableElement(descriptor, i, aSer))
+            1 -> either = Either.Right(compositeDecoder.decodeSerializableElement(descriptor, i, bSer))
+        }
+        compositeDecoder.endStructure(descriptor)
+        return either
+    }
 }
